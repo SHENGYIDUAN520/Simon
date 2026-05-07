@@ -10,6 +10,8 @@
   "face_scale_factor": 1.2,
   "face_min_neighbors": 5,
   "face_min_size": 80,
+  "face_clahe": true,
+  "face_hold_frames": 15,
   "enable_face_sampling": true,
   "sample_save_dir": "artifacts/faces",
   "sample_user_id": "user002",

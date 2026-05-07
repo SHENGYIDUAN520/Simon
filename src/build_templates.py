@@ -1,3 +1,10 @@
+"""
+将 artifacts/faces 下的人脸裁剪按用户聚合成每用户一个模板向量。
+
+文件名须为 userId_... 开头（与 capture_pipeline 保存规则一致）。
+特征与 capture_pipeline.compute_embedding 相同（64×64 灰度、L2 归一化）；
+每用户模板为多样本向量均值后再归一化。
+"""
 import argparse
 import json
 import os
@@ -8,6 +15,7 @@ import numpy as np
 
 
 def compute_embedding(image_path: str) -> np.ndarray:
+    """与在线 capture_pipeline 相同的 4096 维特征，须保持实现一致。"""
     image = cv2.imread(image_path)
     if image is None:
         raise ValueError(f"cannot read image: {image_path}")
@@ -22,6 +30,7 @@ def compute_embedding(image_path: str) -> np.ndarray:
 
 
 def build_db(sample_dir: str) -> dict[str, list[float]]:
+    """按文件名 userId 前缀分组 JPG，每用户取嵌入均值；输出可 JSON 序列化的浮点列表。"""
     grouped: dict[str, list[np.ndarray]] = defaultdict(list)
     for filename in os.listdir(sample_dir):
         if not filename.lower().endswith(".jpg"):
@@ -41,9 +50,9 @@ def build_db(sample_dir: str) -> dict[str, list[float]]:
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Build simple face template database")
-    parser.add_argument("--sample-dir", default="artifacts/faces")
-    parser.add_argument("--output", default="artifacts/face_templates.json")
+    parser = argparse.ArgumentParser(description="从人脸样本目录构建轻量模板库 JSON")
+    parser.add_argument("--sample-dir", default="artifacts/faces", help="人脸 JPG 所在目录")
+    parser.add_argument("--output", default="artifacts/face_templates.json", help="输出模板 JSON 路径")
     return parser.parse_args()
 
 

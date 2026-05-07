@@ -1,3 +1,10 @@
+"""
+实时摄像头预览：可选 Haar 人脸检测、按键保存样本、轻量模板匹配
+（64×64 灰度特征 + 余弦相似度）。
+
+识别同时要求「最低相似度」与「第一、二名分差（margin）」，
+以在身份特征重叠时减少误接受。配置由 JSON 提供，见 config/camera.example.json。
+"""
 import argparse
 import json
 import os
@@ -11,6 +18,8 @@ import numpy as np
 
 @dataclass
 class CameraConfig:
+    """从 JSON 加载的运行时参数（见 load_config）。"""
+    # 采集设备与预览窗口
     camera_index: int = 0
     width: int = 640
     height: int = 480
@@ -18,10 +27,16 @@ class CameraConfig:
     window_name: str = "RaspberryPi Capture Preview"
     save_preview_video: bool = False
     preview_video_path: str = "artifacts/preview.avi"
+    # Haar 人脸检测（OpenCV 自带级联）
     enable_face_detection: bool = True
     face_scale_factor: float = 1.2
     face_min_neighbors: int = 5
     face_min_size: int = 80
+    # 检测前 CLAHE：减轻光照不均、轻微晃动导致的漏检；树莓派上可改为 false 略省算力
+    face_clahe: bool = True
+    # 本帧未检出时沿用上一帧框的最多帧数，减轻 Faces 计数与画框闪烁；0 表示关闭
+    face_hold_frames: int = 15
+    # 按 s 保存人脸裁剪；下列过滤减少局部框、仅眼部等不合格样本
     enable_face_sampling: bool = True
     sample_save_dir: str = "artifacts/faces"
     sample_user_id: str = "user001"
@@ -31,6 +46,7 @@ class CameraConfig:
     sample_min_face_area_ratio: float = 0.04
     sample_require_eye_check: bool = True
     sample_min_eye_count: int = 1
+    # 模板库由 build_templates.py 生成；接受身份需同时满足分数与 margin
     enable_recognition: bool = True
     recognition_threshold: float = 0.96
     recognition_margin_threshold: float = 0.03
@@ -38,6 +54,7 @@ class CameraConfig:
 
 
 def load_config(config_path: str) -> CameraConfig:
+    """从 JSON 读取配置；缺省字段使用 CameraConfig 中的默认值。"""
     with open(config_path, "r", encoding="utf-8") as f:
         raw = json.load(f)
     return CameraConfig(
@@ -52,6 +69,8 @@ def load_config(config_path: str) -> CameraConfig:
         face_scale_factor=float(raw.get("face_scale_factor", 1.2)),
         face_min_neighbors=int(raw.get("face_min_neighbors", 5)),
         face_min_size=int(raw.get("face_min_size", 80)),
+        face_clahe=bool(raw.get("face_clahe", True)),
+        face_hold_frames=int(raw.get("face_hold_frames", 15)),
         enable_face_sampling=bool(raw.get("enable_face_sampling", True)),
         sample_save_dir=str(raw.get("sample_save_dir", "artifacts/faces")),
         sample_user_id=str(raw.get("sample_user_id", "user001")),
@@ -71,6 +90,7 @@ def load_config(config_path: str) -> CameraConfig:
 
 
 def create_writer(cfg: CameraConfig) -> Optional[cv2.VideoWriter]:
+    """可选会话录像（XVID AVI）；关闭时返回 None。"""
     if not cfg.save_preview_video:
         return None
     os.makedirs(os.path.dirname(cfg.preview_video_path), exist_ok=True)
@@ -79,6 +99,7 @@ def create_writer(cfg: CameraConfig) -> Optional[cv2.VideoWriter]:
 
 
 def load_face_detector(cfg: CameraConfig) -> Optional[cv2.CascadeClassifier]:
+    """正脸 Haar 级联；配置关闭检测时为 None。"""
     if not cfg.enable_face_detection:
         return None
     cascade_path = cv2.data.haarcascades + "haarcascade_frontalface_default.xml"
@@ -89,6 +110,7 @@ def load_face_detector(cfg: CameraConfig) -> Optional[cv2.CascadeClassifier]:
 
 
 def load_eye_detector(cfg: CameraConfig) -> Optional[cv2.CascadeClassifier]:
+    """眼部级联，仅用于采样质量校验；关闭眼部检查时为 None。"""
     if not cfg.sample_require_eye_check:
         return None
     cascade_path = cv2.data.haarcascades + "haarcascade_eye.xml"
@@ -107,6 +129,7 @@ def save_face_sample(
     face_id: int,
     padding_ratio: float,
 ) -> Optional[str]:
+    """按 bbox 对称扩边裁剪并写入 JPG；失败返回 None。"""
     x, y, w, h = bbox
     frame_h, frame_w = frame.shape[:2]
     pad_w = int(w * padding_ratio)
@@ -135,6 +158,7 @@ def save_face_sample(
 
 
 def compute_embedding(face_crop) -> np.ndarray:
+    """64×64 灰度展平后 L2 归一化（4096 维），须与 build_templates 一致。"""
     gray = cv2.cvtColor(face_crop, cv2.COLOR_BGR2GRAY)
     resized = cv2.resize(gray, (64, 64))
     normalized = resized.astype(np.float32) / 255.0
@@ -146,6 +170,7 @@ def compute_embedding(face_crop) -> np.ndarray:
 
 
 def load_recognition_db(cfg: CameraConfig) -> dict[str, np.ndarray]:
+    """从 build_templates 生成的 JSON 加载 身份 -> 特征向量。"""
     if not cfg.enable_recognition:
         return {}
     if not os.path.exists(cfg.recognition_db_path):
@@ -160,9 +185,10 @@ def load_recognition_db(cfg: CameraConfig) -> dict[str, np.ndarray]:
     return db
 
 
-def recognize_face(face_crop, db: dict[str, np.ndarray]) -> tuple[str, float]:
+def recognize_face(face_crop, db: dict[str, np.ndarray]) -> tuple[str, float, float]:
+    """返回 (最佳身份, 最高余弦相似度, 次高相似度)，供 margin 门限使用。"""
     if not db:
-        return "unknown", 0.0
+        return "unknown", 0.0, 0.0
     emb = compute_embedding(face_crop)
     best_user = "unknown"
     best_score = -1.0
@@ -181,6 +207,7 @@ def recognize_face(face_crop, db: dict[str, np.ndarray]) -> tuple[str, float]:
 
 
 def run_capture(cfg: CameraConfig) -> None:
+    """主循环：取帧、检测与绘制、可选识别叠字、按 s 采样保存。"""
     cap = cv2.VideoCapture(cfg.camera_index)
     if not cap.isOpened():
         raise RuntimeError(f"Cannot open camera index {cfg.camera_index}")
@@ -198,7 +225,10 @@ def run_capture(cfg: CameraConfig) -> None:
         f"Target settings -> camera={cfg.camera_index}, "
         f"resolution={cfg.width}x{cfg.height}, fps={cfg.fps}"
     )
-    print(f"Face detection -> enabled={cfg.enable_face_detection}")
+    print(
+        f"Face detection -> enabled={cfg.enable_face_detection}, "
+        f"clahe={cfg.face_clahe}, hold_frames={cfg.face_hold_frames}"
+    )
     print(
         f"Face sampling -> enabled={cfg.enable_face_sampling}, "
         f"user={cfg.sample_user_id}"
@@ -220,6 +250,11 @@ def run_capture(cfg: CameraConfig) -> None:
     frame_count = 0
     started_at = time.time()
     last_fps_log = started_at
+    clahe = (
+        cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8)) if cfg.face_clahe else None
+    )
+    last_faces_arr: Optional[np.ndarray] = None
+    hold_left = 0
 
     try:
         while True:
@@ -234,16 +269,40 @@ def run_capture(cfg: CameraConfig) -> None:
             elapsed = max(now - started_at, 1e-6)
             current_fps = frame_count / elapsed
             face_count = 0
-            faces = []
+            # raw_faces：本帧检测器真实输出；faces：可与滞留框合并，用于绘制与识别叠字
+            raw_faces = np.empty((0, 4), dtype=np.int32)
+            faces = raw_faces
 
             if detector is not None:
                 gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-                faces = detector.detectMultiScale(
+                if clahe is not None:
+                    gray = clahe.apply(gray)
+                raw_faces = detector.detectMultiScale(
                     gray,
                     scaleFactor=cfg.face_scale_factor,
                     minNeighbors=cfg.face_min_neighbors,
                     minSize=(cfg.face_min_size, cfg.face_min_size),
                 )
+                raw_faces = np.asarray(raw_faces, dtype=np.int32)
+                if raw_faces.ndim == 1 and raw_faces.size == 4:
+                    raw_faces = raw_faces.reshape(1, 4)
+                elif raw_faces.size == 0:
+                    raw_faces = np.empty((0, 4), dtype=np.int32)
+
+                if len(raw_faces) > 0:
+                    faces = raw_faces
+                    last_faces_arr = raw_faces.copy()
+                    hold_left = cfg.face_hold_frames
+                elif (
+                    cfg.face_hold_frames > 0
+                    and last_faces_arr is not None
+                    and hold_left > 0
+                ):
+                    faces = last_faces_arr
+                    hold_left -= 1
+                else:
+                    faces = np.empty((0, 4), dtype=np.int32)
+
                 face_count = len(faces)
                 for (x, y, w, h) in faces:
                     label = "face"
@@ -252,6 +311,7 @@ def run_capture(cfg: CameraConfig) -> None:
                         user_id, best_score, second_score = recognize_face(
                             face_crop, recognition_db
                         )
+                        # 同时要求高相似度与与第二名的明显分差，抑制误识别。
                         margin = best_score - second_score
                         if (
                             best_score >= cfg.recognition_threshold
@@ -300,15 +360,18 @@ def run_capture(cfg: CameraConfig) -> None:
                     print("[sample] disabled by config, skip save")
                 elif detector is None:
                     print("[sample] detection disabled, no face to save")
-                elif face_count == 0:
-                    print("[sample] no face detected in current frame")
+                elif len(raw_faces) == 0:
+                    print(
+                        "[sample] 本帧检测器未检出人脸；"
+                        "若画面仍有框，仅为滞留显示，不保存以避免位移后裁错"
+                    )
                 else:
                     candidate_faces = []
                     frame_area = max(frame.shape[0] * frame.shape[1], 1)
                     gray_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-                    for bbox in faces:
+                    for bbox in raw_faces:
                         x, y, w, h = bbox
-                        # Filter out tiny or extreme boxes to avoid saving eye-only crops.
+                        # 过滤过小或宽高比异常的框，避免保存到「只有眼睛」的裁剪。
                         if min(w, h) < cfg.sample_min_face_size:
                             continue
                         area_ratio = (w * h) / frame_area
@@ -370,11 +433,11 @@ def run_capture(cfg: CameraConfig) -> None:
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Raspberry Pi camera capture pipeline")
+    parser = argparse.ArgumentParser(description="树莓派/PC 摄像头采集与人脸流水线")
     parser.add_argument(
         "--config",
         default="config/camera.example.json",
-        help="Path to camera json config",
+        help="摄像头与流水线 JSON 配置文件路径",
     )
     return parser.parse_args()
 

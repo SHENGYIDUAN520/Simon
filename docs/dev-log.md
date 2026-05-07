@@ -275,3 +275,20 @@
   - 需要你在新逻辑下再次触发采样（`s`）并确认 `artifacts/faces` 下确实生成对应 `.jpg` 文件。
 - 下一步：
   - 当 `artifacts/faces` 同时包含 `user001` 与 `user002` 样本后，重建模板库并继续 M4-03 双人识别与 unknown 测试。
+
+## 2026-05-07 | LOG-017 | 检测稳定性、unknown 说明与文档/工程补全
+
+- 目标：
+  - 缓解 Haar 在轻微动作下「上一帧有脸、下一帧脸数变 0」的闪烁问题。
+  - 将 `unknown` 判据、配置项与三件套文档、README 对齐，便于答辩与复现。
+- 完成内容：
+  - `src/capture_pipeline.py`：检测前可选 **CLAHE**（`face_clahe`）；**框滞留**（`face_hold_frames`）在漏检帧沿用上一成功检测框，稳定 `Faces` 与叠字；按 `s` 保存**仅使用本帧真实检出**的框，滞留框仅显示不用于落盘，并输出中文提示。
+  - 根目录 `README.md`：已含 `face_clahe` / `face_hold_frames` 与识别双门限说明；本次同步「unknown 含义」与采样口径。
+  - `docs/requirements.md`、`docs/development.md`：新增检测稳定性与界面 unknown 语义条目；更新文档日期。
+  - 源码注释与 argparse 说明此前已改为中文（与本日志一并归档）。
+- 验证结果：
+  - `python -m py_compile src/capture_pipeline.py` 通过。
+- 遗留问题：
+  - 滞留框在人物快速移动时可能与脸部略有偏移（预期权衡）；树莓派实机可酌情关闭 `face_clahe` 或调小 `face_hold_frames`。
+- 下一步：
+  - M5：树莓派 5 + CSI 实机长稳与性能/误识复测，并写入本日志与开发文档。
